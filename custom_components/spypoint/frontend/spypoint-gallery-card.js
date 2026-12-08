@@ -17,6 +17,13 @@
 //   tag "hdvideopend" -> pending status icon (suppressed if "hdvideo" tag is also present)
 //   field hdVideo     -> centered play button -> lightbox
 //   field hdVideoFailed=true -> error icon (replaces the pending icon)
+// Saving HD videos (0.2.5): a save button on every playable video (tile corner, video
+// lightbox, detection panel) writes "<Camera> <YYYY-MM-DD HH.MM.SS>.mp4" (house time) into a
+// folder chosen with the "Video folder" control. That uses the File System Access API
+// (Chrome / Edge / Arc on a computer); the folder handle is kept in this browser's IndexedDB,
+// so it's picked once per browser. Files already in the folder are skipped. Browsers without
+// the API (Safari, Firefox, the HA mobile/desktop app) fall back to an ordinary download into
+// the browser's download folder. Spypoint's S3 bucket allows cross-origin GETs, so no proxy.
 //
 // Lovelace usage:
 //   type: custom:spypoint-gallery-card
@@ -31,6 +38,35 @@
 //   service_data:
 //     config_entry_id: 01KTWFX4AMDKRET7RN2FW3CA6H
 //     limit: 20
+
+// Saved-video folder: one FileSystemDirectoryHandle per browser, kept in IndexedDB.
+const SGC_DB = 'spypoint-gallery', SGC_DIR_KEY = 'videoDir';
+let sgcDir;   // undefined = not loaded yet, null = none chosen
+function sgcIdb(mode, fn) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(SGC_DB, 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('kv');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result, tx = db.transaction('kv', mode), req = fn(tx.objectStore('kv'));
+      tx.oncomplete = () => { db.close(); resolve(req && req.result); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+    };
+  });
+}
+async function sgcGetDir() {
+  if (sgcDir === undefined) {
+    try { sgcDir = (await sgcIdb('readonly', (st) => st.get(SGC_DIR_KEY))) || null; } catch (e) { sgcDir = null; }
+  }
+  return sgcDir;
+}
+async function sgcPickDir() {
+  const h = await window.showDirectoryPicker({ id: 'spypoint-videos', mode: 'readwrite', startIn: sgcDir || 'downloads' });
+  sgcDir = h;
+  try { await sgcIdb('readwrite', (st) => st.put(h, SGC_DIR_KEY)); } catch (e) { /* kept for this page only */ }
+  return h;
+}
+const SGC_CAN_PICK = typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
 
 class SpypointGalleryCard extends HTMLElement {
   setConfig(config) {
@@ -49,6 +85,7 @@ class SpypointGalleryCard extends HTMLElement {
       detections_service: 'pyscript.spypoint_detection_photos', // detections source (get_photos shape + .detection)
       default_source: 'detections',                             // 'detections' | 'cloud'
       default_mode: 'detections',                               // 'detections' | 'rejections' | 'all'
+      default_window: 'cur',                                    // 'cur' | 'h24' | 'today' | 'yday' | 'all'
       map_pulse_entity: 'input_text.spypoint_map_pulse', // bumped on each load to re-render the map
       map_green_key: 'spypoint_map_green',               // localStorage key of loaded-camera bases
       service_data: {},
@@ -63,7 +100,7 @@ class SpypointGalleryCard extends HTMLElement {
     this._selectedCamera = '';   // '' = all cameras; otherwise an HA device_id
     this._source = this._config.default_source === 'cloud' ? 'cloud' : 'detections';
     this._mode = ['detections', 'rejections', 'disagree', 'all'].includes(this._config.default_mode) ? this._config.default_mode : 'detections';
-    this._window = 'cur';        // window key: 'cur' | 'b0'..'bN' | 'h24' | 'today' | 'yday' | 'all'
+    this._window = ['cur', 'h24', 'today', 'yday', 'all'].includes(this._config.default_window) ? this._config.default_window : 'cur';   // window key: 'cur' | 'b0'..'bN' | 'h24' | 'today' | 'yday' | 'all'
     this._taggedOnly = false;    // only photos with a real (non-housekeeping) tag
     this._videoOnly = false;     // only photos that have an HD video
     const baseLimit = Number((this._config.service_data && this._config.service_data.limit) || 48);
@@ -340,10 +377,118 @@ class SpypointGalleryCard extends HTMLElement {
     if (onReady) onReady(overlay);
   }
 
-  _playVideo(url) {
+  // ---- save HD videos (0.2.5) ----
+  _camName(photo) {
+    if (photo.detection && photo.detection.camera_name) return photo.detection.camera_name;
+    for (const d of Object.values((this._hass && this._hass.devices) || {})) {
+      for (const t of d.identifiers || []) {
+        if (Array.isArray(t) && t[0] === 'spypoint' && t[1] === photo.camera) return d.name_by_user || d.name;
+      }
+    }
+    return 'Spypoint ' + (photo.camera || '');
+  }
+
+  // "<Camera> 2026-11-11 10.59.47.mp4", stamped with the capture time on the house clock.
+  _videoFileName(photo) {
+    const safe = (x) => String(x).replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, ' ').trim();
+    const t = new Date(photo.originDate || photo.date);
+    let stamp = '';
+    if (!isNaN(t)) {
+      const p = {};
+      const tz = (this._hass && this._hass.config && this._hass.config.time_zone) || undefined;
+      try {
+        for (const x of new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric',
+          month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(t)) p[x.type] = x.value;
+        stamp = `${p.year}-${p.month}-${p.day} ${p.hour}.${p.minute}.${p.second}`;
+      } catch (e) { stamp = t.toISOString().slice(0, 19).replace('T', ' ').replace(/:/g, '.'); }
+    } else {
+      stamp = String(photo.originName || photo.id || Date.now()).replace(/\.[^.]*$/, '');
+    }
+    return `${safe(this._camName(photo))} ${stamp}.mp4`;
+  }
+
+  _saveBtnHTML(cls, label) {
+    const title = SGC_CAN_PICK ? 'Save HD video to the video folder' : 'Download HD video';
+    return `<button class="${cls}" title="${title}"><ha-icon icon="mdi:content-save"></ha-icon>${label ? ` ${label}` : ''}</button>`;
+  }
+
+  // Save one photo's HD video. btn shows progress: icon + title (+ text if it has a label span).
+  async _saveVideo(btn, photo) {
+    if (!photo || !photo.hdVideo || btn.disabled) return;
+    const icon = btn.querySelector('ha-icon');
+    const label = btn.dataset.label;
+    const show = (ic, title, cls, text) => {
+      if (icon) icon.setAttribute('icon', ic);
+      btn.title = title;
+      btn.classList.remove('busy', 'saved', 'failed');
+      if (cls) btn.classList.add(cls);
+      if (label != null) btn.lastChild.textContent = ' ' + (text || label);
+    };
+    const url = this._join(photo.hdVideo.host, photo.hdVideo.path);
+    const name = this._videoFileName(photo);
+    btn.disabled = true;
+    try {
+      if (!SGC_CAN_PICK) {   // Safari / Firefox / HA app: plain download (cross-origin needs a blob)
+        show('mdi:progress-download', 'Downloading\u2026', 'busy', 'Downloading\u2026');
+        const r = await fetch(url);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(await r.blob());
+        a.download = name;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+        show('mdi:check-circle', `Downloaded ${name}`, 'saved', 'Downloaded');
+        return;
+      }
+      let dir = await sgcGetDir();
+      if (dir && (await dir.queryPermission({ mode: 'readwrite' })) !== 'granted'
+          && (await dir.requestPermission({ mode: 'readwrite' })) !== 'granted') dir = null;
+      if (!dir) { dir = await sgcPickDir(); this._showDirName(); }
+      try {
+        await dir.getFileHandle(name);
+        show('mdi:check-circle', `Already in ${dir.name}: ${name}`, 'saved', 'Already saved');
+        return;
+      } catch (e) { if (e.name !== 'NotFoundError') throw e; }
+      show('mdi:progress-download', `Saving to ${dir.name}\u2026`, 'busy', 'Saving\u2026');
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const fh = await dir.getFileHandle(name, { create: true });
+      try {
+        await r.body.pipeTo(await fh.createWritable());
+      } catch (e) {
+        try { await dir.removeEntry(name); } catch (e2) { /* leave it */ }
+        throw e;
+      }
+      show('mdi:check-circle', `Saved to ${dir.name}: ${name}`, 'saved', 'Saved');
+    } catch (err) {
+      if (err && err.name === 'AbortError') { show('mdi:content-save', btn.title); btn.disabled = false; return; }   // picker cancelled
+      console.error('spypoint: save video failed', err);
+      show('mdi:alert-circle', `Save failed: ${err.message || err}`, 'failed', 'Save failed');
+      btn.disabled = false;
+    }
+  }
+
+  async _showDirName() {
+    const span = this._root && this._root.querySelector('.vdir span');
+    if (!span) return;
+    const d = await sgcGetDir();
+    span.textContent = d ? d.name : 'Choose video folder';
+  }
+
+  _playVideo(photo) {
+    const url = this._join(photo.hdVideo.host, photo.hdVideo.path);
     this._lightbox(
+      `<div style="display:flex;flex-direction:column;align-items:center;gap:12px;max-width:100%;max-height:100%;">` +
       `<video src="${this._esc(url)}" controls autoplay playsinline ` +
-      'style="max-width:100%;max-height:100%;border-radius:8px;"></video>');
+      'style="max-width:100%;max-height:calc(100vh - 110px);border-radius:8px;"></video>' +
+      `<button class="sgc-save" data-label="Save video" style="display:inline-flex;align-items:center;gap:6px;padding:6px 14px;` +
+      `border-radius:6px;border:1px solid #9ad;background:rgba(255,255,255,.08);color:#fff;cursor:pointer;font:inherit;--mdc-icon-size:20px;">` +
+      `<ha-icon icon="mdi:content-save"></ha-icon> Save video</button></div>`,
+      (overlay) => {
+        const b = overlay.querySelector('.sgc-save');
+        b.title = SGC_CAN_PICK ? 'Save HD video to the video folder' : 'Download HD video';
+        b.onclick = (ev) => { ev.stopPropagation(); this._saveVideo(b, photo); };
+      });
   }
 
   _showImage(url) {
@@ -431,7 +576,8 @@ class SpypointGalleryCard extends HTMLElement {
     const tags = (photo.tag || []).map((t) => String(t).toLowerCase());
     let action = '';
     if (photo.hdVideo) {
-      action = `<button class="sgc-btn play-hd"><ha-icon icon="mdi:play-circle"></ha-icon> Play HD video</button>`;
+      action = `<button class="sgc-btn play-hd"><ha-icon icon="mdi:play-circle"></ha-icon> Play HD video</button> `
+        + `<button class="sgc-btn save-hd" data-label="Save video"><ha-icon icon="mdi:content-save"></ha-icon> Save video</button>`;
     } else if (tags.includes('hdvideopend')) {
       action = `<button class="sgc-btn" disabled><ha-icon icon="mdi:progress-clock"></ha-icon> HD video requested — pending</button>`;
     } else if (photo.camera != null && photo.id != null) {
@@ -462,7 +608,7 @@ class SpypointGalleryCard extends HTMLElement {
                  border:1px solid #9ad; background:rgba(255,255,255,.08); color:#fff; cursor:pointer; font:inherit; }
       .sgc-btn:hover:not([disabled]) { background:rgba(255,255,255,.18); }
       .sgc-btn[disabled] { opacity:.6; cursor:default; }
-      .sgc-btn.pending { border-color:#fc6; }
+      .sgc-btn.pending { border-color:#fc6; } .sgc-btn.saved { border-color:#6c6; } .sgc-btn.failed { border-color:#f66; }
       .sgc-btn ha-icon { --mdc-icon-size:20px; }
       @media (max-width:600px) { .sgc-wrap img { max-height:52vh; } .sgc-meta { font-size:.85rem; } }
     </style>`;
@@ -484,6 +630,11 @@ class SpypointGalleryCard extends HTMLElement {
             if (!(photo.tag || []).includes('hdvideopend')) (photo.tag = photo.tag || []).push('hdvideopend');
           }
         };
+        const save = overlay.querySelector('.sgc-btn.save-hd');
+        if (save) {
+          save.title = SGC_CAN_PICK ? 'Save HD video to the video folder' : 'Download HD video';
+          save.onclick = (ev) => { ev.stopPropagation(); this._saveVideo(save, photo); };
+        }
         const play = overlay.querySelector('.sgc-btn.play-hd');
         if (play) play.onclick = (ev) => {
           ev.stopPropagation();
@@ -504,7 +655,7 @@ class SpypointGalleryCard extends HTMLElement {
     if (!photo) return;
     if (photo.detection) { this._openDetection(photo); return; }
     if (photo.hdVideo) {
-      this._playVideo(this._join(photo.hdVideo.host, photo.hdVideo.path));
+      this._playVideo(photo);
       return;
     }
     const frames = this._previewFrames(photo);
@@ -581,7 +732,8 @@ class SpypointGalleryCard extends HTMLElement {
     const HOUSEKEEPING = new Set(['day', 'night', 'preview', 'hdvideopend', 'hdvideo']);
     const tagsOf = (p) => ((p && (p.tag || p.tags)) || []).map((x) => String(x).toLowerCase());
     const isTagged = (p) => tagsOf(p).some((t) => !HOUSEKEEPING.has(t)); // has a real content tag
-    const passes = (p) => (!this._taggedOnly || isTagged(p));
+    // Video: the cloud source asks the service for hdvideo media; detections are filtered here (0.2.6)
+    const passes = (p) => (!this._taggedOnly || isTagged(p)) && !(this._videoOnly && this._source === 'detections' && !(p && p.hdVideo));
     const shownCount = this._photos.filter(passes).length;
 
     const listMode = this._source === 'detections' && this._mode !== 'detections';
@@ -608,7 +760,11 @@ class SpypointGalleryCard extends HTMLElement {
         ? `<button class="play" data-idx="${i}" title="Play HD video"><ha-icon icon="mdi:play-circle"></ha-icon></button>`
         : '';
 
-      return `<figure data-idx="${i}">${corner}${playBadge}<img src="${this._esc(src)}" loading="lazy" />${caption}</figure>`;
+      const saveBadge = (p && p.hdVideo)
+        ? `<button class="sv" data-idx="${i}" title="${SGC_CAN_PICK ? 'Save HD video to the video folder' : 'Download HD video'}"><ha-icon icon="mdi:content-save"></ha-icon></button>`
+        : '';
+
+      return `<figure data-idx="${i}">${corner}${playBadge}${saveBadge}<img src="${this._esc(src)}" loading="lazy" />${caption}</figure>`;
     }).join('');
 
     if (this._hoverTimer) { clearInterval(this._hoverTimer); this._hoverTimer = null; }
@@ -639,6 +795,7 @@ class SpypointGalleryCard extends HTMLElement {
         @media (max-width: 600px) {
           .grid { grid-template-columns: repeat(${this._config.mobile_columns || 2}, 1fr); }
           .dl { width:26px; height:26px; --mdc-icon-size:16px; bottom:5px; right:5px; }
+          .sv { width:26px; height:26px; --mdc-icon-size:16px; bottom:5px; left:5px; }
           .controls { flex-direction:column; align-items:stretch; gap:14px; }
           .controls .cam { max-width:none; width:100%; }
           .controls .photos { width:100%; }
@@ -669,6 +826,19 @@ class SpypointGalleryCard extends HTMLElement {
                 background:rgba(0,0,0,.5); color:#fff; border:none; cursor:pointer;
                 --mdc-icon-size:40px; }
         .play ha-icon { color:#fff; }
+        .sv { position:absolute; bottom:6px; left:6px; z-index:1; display:flex; align-items:center; justify-content:center;
+              width:34px; height:34px; border-radius:50%; padding:0; border:none; cursor:pointer;
+              background:rgba(0,0,0,.55); --mdc-icon-size:20px; box-shadow:0 1px 4px rgba(0,0,0,.6); }
+        .sv ha-icon { color:#fff; }
+        .sv:hover { background:rgba(0,0,0,.75); }
+        .sv.busy { animation:sgc-pulse 1.2s ease-in-out infinite; }
+        .sv.saved { background:#2e7d32; }
+        .sv.failed { background:#c62828; }
+        .controls .vdir { display:inline-flex; align-items:center; gap:6px; background:none; color:var(--primary-text-color);
+                          border:1px solid var(--divider-color); border-radius:6px; padding:5px 10px; font-size:.9rem;
+                          cursor:pointer; --mdc-icon-size:18px; max-width:260px; }
+        .controls .vdir span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .controls .vdir:disabled { opacity:.55; cursor:default; }
         .play:hover { background:rgba(0,0,0,.7); }
         .list { display:flex; flex-direction:column; padding:0 16px 16px; font-size:.9rem; }
         .list .row { display:grid; grid-template-columns: 9.5em 10em minmax(10em,1.4fr) 3.5em 3.5em minmax(6em,1fr);
@@ -713,13 +883,14 @@ class SpypointGalleryCard extends HTMLElement {
         <div class="checks">
           ${winSel}
           <label><input type="checkbox" class="tagchk"${this._taggedOnly ? ' checked' : ''}/> Tagged</label>
-          ${this._source === 'cloud' ? `<label><input type="checkbox" class="vidchk"${this._videoOnly ? ' checked' : ''}/> Video</label>` : ''}
+          <label title="Only photos with an HD video"><input type="checkbox" class="vidchk"${this._videoOnly ? ' checked' : ''}/> Video</label>
         </div>
         <label class="photos">Photos
           <input type="range" class="lim" min="1" max="${this._sliderMax}" value="${this._limit}"/>
           <span class="limval">${this._limit}</span>
         </label>
         <button class="load">Load Photos</button>
+        <button class="vdir" ${SGC_CAN_PICK ? 'title="Folder on this computer where Save video writes HD videos (click to change)"' : 'disabled title="This browser can\'t write to a chosen folder, so Save video downloads to its download folder. Use Chrome or Edge to pick a folder."'}><ha-icon icon="mdi:folder-download"></ha-icon><span>${SGC_CAN_PICK ? 'Video folder' : 'Downloads folder'}</span></button>
       </div>
       ${this._error ? `<div class="err">${this._esc(this._error)}</div>` : ''}
       ${!this._error && shownCount === 0 ? `<div class="empty">${!this._loaded ? `Press \u201CLoad Photos\u201D to load ${this._source === 'detections' ? 'detections' : 'images'}.` : ((this._taggedOnly || this._videoOnly) && this._photos.length ? 'No matching photos.' : 'No photos.')}</div>` : ''}
@@ -762,7 +933,7 @@ class SpypointGalleryCard extends HTMLElement {
     if (tag) tag.onchange = () => { this._taggedOnly = tag.checked; this._render(); };
 
     const vid = this._root.querySelector('.vidchk');
-    if (vid) vid.onchange = () => { this._videoOnly = vid.checked; };
+    if (vid) vid.onchange = () => { this._videoOnly = vid.checked; if (this._source === 'detections') this._render(); };
 
     const sl = this._root.querySelector('.lim');
     const lv = this._root.querySelector('.limval');
@@ -777,11 +948,25 @@ class SpypointGalleryCard extends HTMLElement {
         this._requestVideo(b, this._photos[Number(b.dataset.idx)]);
       };
     });
+    this._root.querySelectorAll('.sv').forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        this._saveVideo(b, this._photos[Number(b.dataset.idx)]);
+      };
+    });
+    const vdir = this._root.querySelector('.vdir');
+    if (vdir && SGC_CAN_PICK) {
+      this._showDirName();
+      vdir.onclick = async () => {
+        try { await sgcPickDir(); } catch (e) { if (e.name !== 'AbortError') console.error('spypoint: folder pick failed', e); }
+        this._showDirName();
+      };
+    }
     this._root.querySelectorAll('.play').forEach((b) => {
       b.onclick = (e) => {
         e.stopPropagation();
         const p = this._photos[Number(b.dataset.idx)];
-        if (p && p.hdVideo) this._playVideo(this._join(p.hdVideo.host, p.hdVideo.path));
+        if (p && p.hdVideo) this._playVideo(p);
       };
     });
     this._root.querySelectorAll('figure[data-idx]').forEach((fig) => {
